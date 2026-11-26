@@ -1,4 +1,5 @@
-"""TubeGrab - step 1: health check + a bare page that downloads one video.
+"""TubeGrab - step 2: health check + a bare page that downloads one video
+as a browser-friendly MP4 (H.264/AAC, faststart).
 
 The download runs synchronously in this step (the page waits until it's done).
 Background jobs and the JSON API come in step 3.
@@ -6,16 +7,15 @@ Background jobs and the JSON API come in step 3.
 
 import html
 import logging
-import os
 import re
-from pathlib import Path
+import shutil
 
 import yt_dlp
 from fastapi import FastAPI, Form, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse
 
-DOWNLOAD_DIR = Path(os.environ.get("DOWNLOAD_DIR", "/data/downloads"))
-MAX_HEIGHT = int(os.environ.get("MAX_HEIGHT", "1080"))
+from app import media
+from app.media import DOWNLOAD_DIR, MAX_HEIGHT, TMP_DIR
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("tubegrab")
@@ -31,9 +31,10 @@ PAGE = """<!doctype html>
 <h1>TubeGrab</h1>
 <form method="post" action="/download">
   <input name="url" size="60" placeholder="https://www.youtube.com/watch?v=..." required>
-  <button type="submit">Download</button>
+  <button type="submit">Download</button><br>
+  <label><input type="checkbox" name="force_reencode" value="1"> Force re-encode (testing the fallback)</label>
 </form>
-<p><small>Step 1: the page waits until the download finishes.</small></p>
+<p><small>Step 2: the page waits until the download finishes.</small></p>
 {body}
 </body></html>"""
 
@@ -41,13 +42,14 @@ PAGE = """<!doctype html>
 @app.on_event("startup")
 def startup() -> None:
     DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(TMP_DIR, ignore_errors=True)  # leftovers from an interrupted download
     log.info("TubeGrab started. yt-dlp %s, downloads in %s, max height %sp",
              yt_dlp.version.__version__, DOWNLOAD_DIR, MAX_HEIGHT)
 
 
 @app.get("/health")
 def health() -> dict:
-    return {"status": "ok"}
+    return {"status": "ok", "yt_dlp_version": yt_dlp.version.__version__}
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -55,56 +57,36 @@ def index() -> str:
     return PAGE.format(body="")
 
 
-def download(url: str) -> dict:
-    """Download one video as MP4 (H.264 + AAC where YouTube offers it)."""
-    h = MAX_HEIGHT
-    opts = {
-        "outtmpl": str(DOWNLOAD_DIR / "%(id)s.%(ext)s"),
-        # Prefer YouTube's native H.264 video + M4A audio so we only need to mux.
-        # (Fallback re-encoding and faststart are added in step 2.)
-        "format": (
-            f"bv*[vcodec^=avc1][height<={h}]+ba[ext=m4a]"
-            f"/b[ext=mp4][height<={h}]"
-            f"/bv*[height<={h}]+ba/b"
-        ),
-        "merge_output_format": "mp4",
-        "noplaylist": True,
-        "quiet": True,
-        "no_warnings": False,
-        "noprogress": True,
-    }
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-    return info
+def error_page(msg: str) -> str:
+    return PAGE.format(body=f"<p><b>Error:</b> {html.escape(msg)}</p>")
 
 
 @app.post("/download", response_class=HTMLResponse)
-def do_download(url: str = Form(...)) -> str:
+def do_download(url: str = Form(...), force_reencode: str = Form("")) -> str:
     # Plain `def` so FastAPI runs it in a worker thread and /health stays responsive.
     url = url.strip()
-    log.info("Download requested: %s", url)
+    log.info("Download requested: %s (force_reencode=%s)", url, bool(force_reencode))
     try:
-        info = download(url)
+        r = media.download(url, force_reencode=bool(force_reencode))
     except yt_dlp.utils.DownloadError as e:
         log.error("yt-dlp failed for %s: %s", url, e)
-        return PAGE.format(body=f"<p><b>Error:</b> {html.escape(str(e))}</p>")
+        return error_page(str(e))
     except Exception as e:  # noqa: BLE001
-        log.exception("Unexpected error for %s", url)
-        return PAGE.format(body=f"<p><b>Error:</b> {html.escape(str(e))}</p>")
+        log.exception("Failed for %s", url)
+        return error_page(str(e))
 
-    file_name = f"{info['id']}.mp4"
-    path = DOWNLOAD_DIR / file_name
-    if not path.exists():
-        return PAGE.format(body="<p><b>Error:</b> download finished but no MP4 was produced.</p>")
-
-    title = info.get("title") or info["id"]
-    size_mb = path.stat().st_size / 1_000_000
-    log.info("Done: %s (%s, %.1f MB, %sx%s, %s/%s)", title, file_name, size_mb,
-             info.get("width"), info.get("height"), info.get("vcodec"), info.get("acodec"))
+    c = r.check
+    ok = "OK" if (c.browser_ok and c.faststart) else "PROBLEM"
     body = (
-        f"<p>Done: <b>{html.escape(title)}</b> ({size_mb:.1f} MB, {info.get('height')}p)</p>"
-        f'<p><a href="/files/{file_name}">Save MP4</a> &nbsp; '
-        f'<a href="/files/{file_name}?inline=1" target="_blank">Play in browser</a></p>'
+        f"<p>Done: <b>{html.escape(r.title)}</b></p>"
+        "<ul>"
+        f"<li>Size: {r.size / 1_000_000:.1f} MB, {c.width}x{c.height}</li>"
+        f"<li>Video: {c.video_codec}, audio: {c.audio_codec}, faststart: {'yes' if c.faststart else 'no'}"
+        f" &rarr; <b>{ok}</b></li>"
+        f"<li>{'Re-encoded with ffmpeg (fallback)' if r.reencoded else 'Native YouTube H.264/AAC, remuxed only (no re-encode)'}</li>"
+        "</ul>"
+        f'<p><a href="/files/{r.path.name}">Save MP4</a> &nbsp; '
+        f'<a href="/files/{r.path.name}?inline=1" target="_blank">Play in browser</a></p>'
     )
     return PAGE.format(body=body)
 

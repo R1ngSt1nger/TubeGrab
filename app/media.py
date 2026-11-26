@@ -1,0 +1,193 @@
+"""Download a YouTube video and turn it into a browser-friendly MP4.
+
+Pipeline:
+  1. yt-dlp downloads into a private temp folder, preferring YouTube's native
+     H.264 (avc1) video + AAC (m4a) audio so nothing needs re-encoding.
+  2. ffprobe checks the codecs of what we got.
+  3. ffmpeg writes the final <video_id>.mp4:
+       - H.264 + AAC already  -> stream copy (remux, seconds)
+       - anything else        -> re-encode to H.264/AAC (slow fallback)
+     Either way with `-movflags +faststart` so playback starts straight away.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import shutil
+import struct
+import subprocess
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+
+import yt_dlp
+
+log = logging.getLogger("tubegrab.media")
+
+DOWNLOAD_DIR = Path(os.environ.get("DOWNLOAD_DIR", "/data/downloads"))
+TMP_DIR = DOWNLOAD_DIR / ".tmp"
+MAX_HEIGHT = int(os.environ.get("MAX_HEIGHT", "1080"))
+
+
+@dataclass
+class MediaCheck:
+    video_codec: str | None
+    audio_codec: str | None
+    width: int | None
+    height: int | None
+    faststart: bool
+
+    @property
+    def browser_ok(self) -> bool:
+        return self.video_codec == "h264" and self.audio_codec in ("aac", None)
+
+
+@dataclass
+class Result:
+    video_id: str
+    title: str
+    duration: int | None
+    path: Path
+    size: int
+    reencoded: bool
+    check: MediaCheck
+
+
+def format_selector(max_height: int) -> str:
+    h = max_height
+    return "/".join([
+        # 1. Native H.264 + AAC, up to max height (YouTube offers avc1 up to 1080p)
+        f"bv*[vcodec^=avc1][height<={h}]+ba[acodec^=mp4a]",
+        # 2. Single progressive H.264/AAC file (usually 360p)
+        f"b[vcodec^=avc1][acodec^=mp4a][height<={h}]",
+        # 3. Anything up to max height -> re-encoded afterwards
+        f"bv*[height<={h}]+ba",
+        f"b[height<={h}]",
+        # 4. Last resort: whatever exists (re-encoded, and scaled down)
+        "bv*+ba/b",
+    ])
+
+
+def probe(path: Path) -> MediaCheck:
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,codec_name,width,height",
+         "-of", "json", str(path)],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    streams = json.loads(out).get("streams", [])
+    v = next((s for s in streams if s.get("codec_type") == "video"), {})
+    a = next((s for s in streams if s.get("codec_type") == "audio"), {})
+    return MediaCheck(
+        video_codec=v.get("codec_name"),
+        audio_codec=a.get("codec_name"),
+        width=v.get("width"),
+        height=v.get("height"),
+        faststart=has_faststart(path),
+    )
+
+
+def has_faststart(path: Path) -> bool:
+    """True if the MP4's 'moov' box comes before 'mdat' (top-level boxes)."""
+    try:
+        with path.open("rb") as f:
+            while True:
+                header = f.read(8)
+                if len(header) < 8:
+                    return False
+                size, box = struct.unpack(">I4s", header)
+                if box == b"moov":
+                    return True
+                if box == b"mdat":
+                    return False
+                if size == 1:  # 64-bit size
+                    size = struct.unpack(">Q", f.read(8))[0]
+                    f.seek(size - 16, os.SEEK_CUR)
+                elif size == 0:  # box runs to end of file
+                    return False
+                else:
+                    f.seek(size - 8, os.SEEK_CUR)
+    except OSError:
+        return False
+
+
+def run_ffmpeg(args: list[str]) -> None:
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", *args]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg failed: {proc.stderr.strip()[-500:]}")
+
+
+def finalise(src: Path, dst: Path, max_height: int,
+             force_reencode: bool = False) -> tuple[bool, MediaCheck]:
+    """Write dst as faststart H.264/AAC MP4. Returns (reencoded, check-of-source)."""
+    src_check = probe(src)
+    log.info("Downloaded streams: video=%s audio=%s %sx%s",
+             src_check.video_codec, src_check.audio_codec, src_check.width, src_check.height)
+
+    if src_check.browser_ok and not force_reencode:
+        # Already H.264/AAC: just remux with the moov atom at the front.
+        run_ffmpeg(["-i", str(src), "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
+                    "-movflags", "+faststart", str(dst)])
+        return False, src_check
+
+    log.warning("Not H.264/AAC, re-encoding (this is slower): video=%s audio=%s",
+                src_check.video_codec, src_check.audio_codec)
+    run_ffmpeg([
+        "-i", str(src), "-map", "0:v:0", "-map", "0:a:0?",
+        # Never upscale; cap height, keep even dimensions for H.264
+        "-vf", f"scale=-2:'min({max_height},ih)'",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-profile:v", "high", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "160k", "-ac", "2",
+        "-movflags", "+faststart", str(dst),
+    ])
+    return True, src_check
+
+
+def download(url: str, max_height: int = MAX_HEIGHT, force_reencode: bool = False) -> Result:
+    # Private temp folder per download; removed afterwards whatever happens.
+    work = TMP_DIR / uuid.uuid4().hex
+    work.mkdir(parents=True)
+
+    try:
+        opts = {
+            "outtmpl": str(work / "source.%(ext)s"),
+            "format": format_selector(max_height),
+            "merge_output_format": "mp4",
+            "noplaylist": True,
+            "quiet": True,
+            "noprogress": True,
+        }
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            log.info("yt-dlp picked format %s (%s)", info.get("format_id"), info.get("format"))
+        video_id = info["id"]
+
+        sources = [p for p in work.iterdir() if p.name.startswith("source.") and p.is_file()]
+        if not sources:
+            raise RuntimeError("yt-dlp finished but produced no file")
+        src = max(sources, key=lambda p: p.stat().st_size)
+
+        final = DOWNLOAD_DIR / f"{video_id}.mp4"
+        tmp_final = work / "final.mp4"
+        reencoded, _ = finalise(src, tmp_final, max_height, force_reencode)
+        tmp_final.replace(final)  # same filesystem -> atomic
+
+        check = probe(final)
+        size = final.stat().st_size
+        log.info("Saved %s: %s/%s %sx%s faststart=%s reencoded=%s %.1f MB",
+                 final.name, check.video_codec, check.audio_codec, check.width, check.height,
+                 check.faststart, reencoded, size / 1_000_000)
+        return Result(
+            video_id=video_id,
+            title=info.get("title") or video_id,
+            duration=info.get("duration"),
+            path=final,
+            size=size,
+            reencoded=reencoded,
+            check=check,
+        )
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
