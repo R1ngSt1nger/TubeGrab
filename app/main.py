@@ -5,11 +5,13 @@ from __future__ import annotations
 import logging
 import re
 import secrets
+import unicodedata
 import shutil
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import yt_dlp
 from fastapi import APIRouter, Depends, FastAPI, Request
@@ -153,6 +155,16 @@ def safe_filename(title: str | None, fallback: str) -> str:
     return f"{name or fallback}.mp4"
 
 
+def content_disposition(filename: str, kind: str) -> str:
+    """Both forms: plain filename= (ASCII, for curl -J and simple clients) and
+    filename*= (UTF-8, used by browsers for accents/emoji)."""
+    ascii_name = unicodedata.normalize("NFKD", filename).encode("ascii", "ignore").decode()
+    ascii_name = re.sub(r"\s+", " ", ascii_name).strip().replace(" .mp4", ".mp4")
+    if not re.search(r"[A-Za-z0-9]", ascii_name.removesuffix(".mp4")):  # title was all non-ASCII
+        ascii_name = "video.mp4"
+    return f"{kind}; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename)}"
+
+
 @api.get("/info")
 def info() -> dict:
     return {
@@ -201,11 +213,10 @@ def get_file(job_id: str, inline: int = 0) -> FileResponse:
     title = job.title
     if not job.clip.whole:
         title = f"{title or job.video_id} ({clip_label(job.start_seconds, job.end_seconds)})"
-    return FileResponse(
-        job.path, media_type="video/mp4",
-        filename=safe_filename(title, job.video_id),
-        content_disposition_type="inline" if inline else "attachment",
-    )
+    disposition = content_disposition(safe_filename(title, job.video_id),
+                                      "inline" if inline else "attachment")
+    return FileResponse(job.path, media_type="video/mp4",
+                        headers={"Content-Disposition": disposition})
 
 
 @api.delete("/jobs/{job_id}", status_code=204)
