@@ -25,7 +25,8 @@ from typing import Callable
 
 import yt_dlp
 
-from app.config import DOWNLOAD_DIR, MAX_HEIGHT, TMP_DIR
+from app.config import DOWNLOAD_DIR, MAX_DURATION_MINUTES, MAX_FILESIZE_MB, MAX_HEIGHT, TMP_DIR
+from app.errors import MediaError, fmt_minutes, fmt_size
 
 log = logging.getLogger("tubegrab.media")
 
@@ -154,16 +155,24 @@ class Progress:
     audio starts.
     """
 
-    def __init__(self, requested: list[dict], on_progress: Callable[[float], None]):
+    def __init__(self, requested: list[dict], on_progress: Callable[[float], None],
+                 max_bytes: int | None = None):
         self.expected = [f.get("filesize") or f.get("filesize_approx") or 0 for f in requested] or [0]
         self.on_progress = on_progress
+        self.max_bytes = max_bytes
         self.done_files: dict[str, int] = {}
+        self.bytes_per_file: dict[str, int] = {}
         self.last = 0.0
 
     def hook(self, d: dict) -> None:
         name = d.get("filename") or ""
         got = d.get("downloaded_bytes") or 0
         total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+        # Size limit, enforced while downloading (estimates can be missing or wrong)
+        self.bytes_per_file[name] = max(got, total if d.get("status") == "finished" else 0)
+        downloaded = sum(self.bytes_per_file.values())
+        if self.max_bytes and downloaded > self.max_bytes:
+            raise too_large(downloaded, self.max_bytes, partial=True)
         if d.get("status") == "finished":
             self.done_files[name] = 1
             got, total = 1, 1
@@ -186,6 +195,26 @@ def _noop(*_a, **_k) -> None:
     pass
 
 
+def too_large(size: float, limit: int, partial: bool = False) -> MediaError:
+    shown = f"over {fmt_size(size)}" if partial else fmt_size(size)
+    return MediaError("too_large", f"Video is too large ({shown}). The limit is {fmt_size(limit)}.")
+
+
+def check_limits(info: dict, max_duration: int | None, max_bytes: int | None) -> None:
+    """Reject before downloading anything, where the metadata lets us."""
+    if info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming", "post_live"):
+        raise MediaError("live", "Live streams and upcoming premieres can't be downloaded.")
+    duration = info.get("duration")
+    if max_duration and duration and duration > max_duration:
+        raise MediaError("too_long",
+                         f"Video is too long ({fmt_minutes(duration)}). The limit is {fmt_minutes(max_duration)}.")
+    requested = info.get("requested_formats") or [info]
+    sizes = [f.get("filesize") or f.get("filesize_approx") for f in requested]
+    if max_bytes and all(sizes) and sum(sizes) > max_bytes:
+        raise MediaError("too_large",
+                         f"Video is too large ({fmt_size(sum(sizes))}). The limit is {fmt_size(max_bytes)}.")
+
+
 def download(
     url: str,
     max_height: int = MAX_HEIGHT,
@@ -193,6 +222,8 @@ def download(
     on_meta: Callable[[dict], None] = _noop,
     on_progress: Callable[[float], None] = _noop,
     on_processing: Callable[[], None] = _noop,
+    max_duration: int | None = MAX_DURATION_MINUTES * 60,
+    max_bytes: int | None = MAX_FILESIZE_MB * 1024 * 1024,
 ) -> Result:
     """Download `url` (a canonical single-video URL) to DOWNLOAD_DIR/<id>.mp4.
 
@@ -218,10 +249,12 @@ def download(
             info = ydl.extract_info(url, download=False)
             on_meta(info)
             requested = info.get("requested_formats") or [info]
-            log.info("yt-dlp picked format %s (%s)", info.get("format_id"), info.get("format"))
+            log.info("yt-dlp picked format %s (%s), duration %ss", info.get("format_id"),
+                     info.get("format"), info.get("duration"))
+            check_limits(info, max_duration, max_bytes)
 
             # Pass 2: download what was chosen.
-            progress = Progress(requested, on_progress)
+            progress = Progress(requested, on_progress, max_bytes)
             ydl.add_progress_hook(progress.hook)
             ydl.add_postprocessor_hook(lambda d: on_processing() if d.get("status") == "started" else None)
             info = ydl.process_ie_result(info, download=True)
@@ -236,6 +269,8 @@ def download(
         final = DOWNLOAD_DIR / f"{video_id}.mp4"
         tmp_final = work / "final.mp4"
         reencoded, _ = finalise(src, tmp_final, max_height, force_reencode)
+        if max_bytes and tmp_final.stat().st_size > max_bytes:  # e.g. after a re-encode
+            raise too_large(tmp_final.stat().st_size, max_bytes)
         tmp_final.replace(final)  # same filesystem -> atomic
 
         check = probe(final)

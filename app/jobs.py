@@ -7,7 +7,6 @@ downloads run at once; the rest wait as `queued`.
 from __future__ import annotations
 
 import logging
-import re
 import secrets
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -18,6 +17,7 @@ from pathlib import Path
 import yt_dlp
 
 from app import config, media
+from app.errors import MediaError, classify
 from app.urls import canonical_url
 
 log = logging.getLogger("tubegrab.jobs")
@@ -78,14 +78,6 @@ class Job:
             "finished_at": iso(self.finished_at),
             "expires_at": iso(self.expires_at),
         }
-
-
-def clean_ytdlp_error(e: Exception) -> str:
-    """'ERROR: [youtube] abc: Video unavailable' -> 'Video unavailable'."""
-    msg = str(e).strip()
-    msg = re.sub(r"^ERROR:\s*", "", msg)
-    msg = re.sub(r"^\[[^\]]+\]\s*[A-Za-z0-9_-]+:\s*", "", msg)
-    return msg.splitlines()[0] if msg else "unknown error"
 
 
 class JobStore:
@@ -181,14 +173,22 @@ class JobStore:
         except Cancelled:
             log.info("Job %s cancelled", job.id)
             return
+        except MediaError as e:  # a limit (too long / too large / live)
+            log.warning("Job %s rejected [%s]: %s", job.id, e.code, e.message)
+            self._fail(job, e.code, e.message)
+            return
         except yt_dlp.utils.DownloadError as e:
+            # Exceptions raised in our hooks come back wrapped by yt-dlp
             cause = (getattr(e, "exc_info", None) or (None, None))[1]
             if job.cancelled or isinstance(cause, Cancelled):
                 log.info("Job %s cancelled", job.id)
                 return
-            log.error("Job %s yt-dlp error: %s", job.id, e)
-            self._fail(job, "download_failed",
-                       f"Download failed: {clean_ytdlp_error(e)}. Updating yt-dlp often fixes this.")
+            err = cause if isinstance(cause, MediaError) else classify(str(e))
+            log.error("Job %s failed [%s]. yt-dlp said: %s", job.id, err.code, str(e).strip())
+            if err.code in ("bot_check", "download_failed"):
+                log.error("If this keeps happening, update yt-dlp: "
+                          "docker compose build --pull && docker compose up -d")
+            self._fail(job, err.code, err.message)
             return
         except Exception as e:  # noqa: BLE001
             log.exception("Job %s failed unexpectedly", job.id)
