@@ -7,6 +7,8 @@ downloads run at once; the rest wait as `queued`.
 from __future__ import annotations
 
 import logging
+import shutil
+import time
 import secrets
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -125,6 +127,43 @@ class JobStore:
             self._remove_file(job)
         log.info("Job %s deleted", job.id)
         return True
+
+    def cleanup(self) -> None:
+        """Delete expired files and forget expired jobs. Safe to call any time."""
+        cutoff = now() - timedelta(seconds=config.RETENTION_SECONDS)
+        expired: list[Job] = []
+        with self._lock:
+            for job in list(self._jobs.values()):
+                if job.status in FINAL and job.finished_at and job.finished_at < cutoff:
+                    expired.append(self._jobs.pop(job.id))
+            live_paths = {j.path for j in self._jobs.values() if j.path}
+        for job in expired:
+            if job.path not in live_paths:
+                self._remove_file(job)
+            log.info("Job %s expired (%s)", job.id, job.status)
+
+        # Files no job knows about (e.g. from before a restart), by age
+        limit = time.time() - config.RETENTION_SECONDS
+        for path in config.DOWNLOAD_DIR.iterdir():
+            if path.name.startswith(".") or not path.is_file() or path in live_paths:
+                continue
+            try:
+                if path.stat().st_mtime < limit:
+                    path.unlink()
+                    log.info("Removed old file %s", path.name)
+            except OSError as e:
+                log.warning("Could not remove %s: %s", path, e)
+
+        # Abandoned temp folders (a crash mid-download); active ones are recent
+        if config.TMP_DIR.is_dir():
+            stale = time.time() - config.STALE_TMP_SECONDS
+            for d in config.TMP_DIR.iterdir():
+                try:
+                    if d.stat().st_mtime < stale:
+                        shutil.rmtree(d, ignore_errors=True)
+                        log.info("Removed stale temp folder %s", d.name)
+                except OSError:
+                    pass
 
     # --- internals ---------------------------------------------------------
 

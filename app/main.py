@@ -6,6 +6,7 @@ import logging
 import re
 import secrets
 import shutil
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -37,7 +38,20 @@ async def lifespan(_app: FastAPI):
         config.MAX_DURATION_MINUTES, config.MAX_FILESIZE_MB, config.MAX_CONCURRENT,
         config.RETENTION_HOURS, "required" if config.API_KEY else "off",
     )
+    stop = threading.Event()
+
+    def cleanup_loop() -> None:
+        while True:
+            try:
+                store.cleanup()
+            except Exception:  # noqa: BLE001 - never let the cleaner die
+                log.exception("Cleanup failed")
+            if stop.wait(config.CLEANUP_INTERVAL_SECONDS):
+                return
+
+    threading.Thread(target=cleanup_loop, name="cleanup", daemon=True).start()
     yield
+    stop.set()
 
 
 app = FastAPI(title="TubeGrab", version="1", lifespan=lifespan,

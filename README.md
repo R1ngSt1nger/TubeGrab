@@ -2,7 +2,7 @@
 
 A small self-hosted service that downloads a YouTube video as an MP4 (H.264 + AAC) so TopGreen can play it from its own server.
 
-> Work in progress. This is **step 4**: background download jobs, the JSON API (see API.md), clear error codes and duration/size limits, and a basic web page that lists jobs. The full README (API, curl examples, config) comes in step 6.
+> Work in progress. This is **step 5**: background download jobs, the JSON API (see API.md), clear error codes and limits, automatic cleanup, and the manual web page. The full README (API, curl examples, config) comes in step 6.
 >
 > The agreed TubeGrab <-> TopGreen interface is in [API.md](API.md).
 

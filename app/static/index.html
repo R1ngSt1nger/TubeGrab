@@ -4,25 +4,29 @@
 <meta charset="utf-8">
 <title>TubeGrab</title>
 <style>
-  body { font-family: sans-serif; margin: 1.5em; }
-  table { border-collapse: collapse; margin-top: 1em; }
-  td, th { border-bottom: 1px solid #ccc; padding: .3em .6em; text-align: left; vertical-align: top; }
+  body { font-family: sans-serif; margin: 1.5em; max-width: 60em; }
+  table { border-collapse: collapse; margin-top: 1em; width: 100%; }
+  td, th { border-bottom: 1px solid #ccc; padding: .4em .6em; text-align: left; vertical-align: top; }
+  small, .muted { color: #666; }
   .failed { color: #b00; }
   .done { color: #070; }
+  progress { width: 8em; vertical-align: middle; }
 </style>
 </head>
 <body>
 <h1>TubeGrab</h1>
 <form id="f">
-  <input id="url" size="60" placeholder="https://www.youtube.com/watch?v=..." required>
+  <input id="url" size="60" placeholder="Paste a YouTube video link" required autofocus>
   <button>Download</button>
   <span id="msg"></span>
 </form>
+<p id="info" class="muted"></p>
 
 <table>
   <thead><tr><th>Video</th><th>Status</th><th>Size</th><th></th></tr></thead>
   <tbody id="jobs"><tr><td colspan="4">Loading…</td></tr></tbody>
 </table>
+<p class="muted"><small>API: <a href="/docs">/docs</a> · job history is lost when TubeGrab restarts</small></p>
 
 <script>
 const $ = (id) => document.getElementById(id);
@@ -40,31 +44,45 @@ async function api(path, opts = {}) {
   return r;
 }
 
-function mb(bytes) { return bytes ? (bytes / 1e6).toFixed(1) + " MB" : ""; }
-function mins(s) { return s ? Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0") : ""; }
+const mb = (b) => b ? (b / 1e6).toFixed(1) + " MB" : "";
+const mins = (s) => s ? Math.floor(s / 60) + ":" + String(Math.round(s % 60)).padStart(2, "0") : "";
+const time = (iso) => iso ? new Date(iso).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" }) : "";
 
-function statusText(j) {
-  if (j.status === "downloading") return "downloading " + (j.progress ?? 0).toFixed(0) + "%";
-  if (j.status === "failed") return "failed: " + esc(j.error);
-  return j.status;
+function statusCell(j) {
+  switch (j.status) {
+    case "queued": return "waiting for a free slot…";
+    case "downloading": return `<progress max="100" value="${j.progress ?? 0}"></progress> ${(j.progress ?? 0).toFixed(0)}%`;
+    case "processing": return "converting to MP4…";
+    case "done": return `done<br><small>kept until ${esc(time(j.expires_at))}</small>`;
+    case "failed": return `failed: ${esc(j.error)}`;
+    default: return esc(j.status);
+  }
+}
+
+async function loadInfo() {
+  try {
+    const i = await (await api("/api/info")).json();
+    $("info").textContent = `Max ${i.max_height}p · ${i.max_duration_seconds / 60} min · ` +
+      `${Math.round(i.max_filesize_bytes / 1048576)} MB · ${i.max_concurrent} at a time · ` +
+      `files kept ${i.retention_hours} h · yt-dlp ${i.yt_dlp_version}`;
+  } catch (e) { /* not important */ }
 }
 
 async function refresh() {
   try {
-    const r = await api("/api/jobs");
-    const { jobs } = await r.json();
+    const { jobs } = await (await api("/api/jobs")).json();
     $("jobs").innerHTML = jobs.length ? jobs.map(j => `
       <tr>
-        <td>${esc(j.title || j.url)}<br><small>${esc(j.url)} ${j.duration_seconds ? "· " + mins(j.duration_seconds) : ""} ${j.height ? "· " + j.height + "p" : ""}</small></td>
-        <td class="${j.status}">${statusText(j)}</td>
+        <td>${j.title ? esc(j.title) + "<br>" : ""}<small>${esc(j.url)}${j.duration_seconds ? " · " + mins(j.duration_seconds) : ""}${j.height ? " · " + j.height + "p" : ""}</small></td>
+        <td class="${j.status}">${statusCell(j)}</td>
         <td>${mb(j.filesize_bytes)}</td>
-        <td>
+        <td style="white-space:nowrap">
           ${j.status === "done" ? `<a href="${j.file_url}">Save MP4</a> · <a href="${j.file_url}?inline=1" target="_blank">Play</a> · ` : ""}
-          <a href="#" onclick="del('${j.id}');return false">Delete</a>
+          <a href="#" onclick="del('${j.id}');return false">${j.status === "done" || j.status === "failed" ? "Delete" : "Cancel"}</a>
         </td>
-      </tr>`).join("") : `<tr><td colspan="4">No downloads yet.</td></tr>`;
+      </tr>`).join("") : `<tr><td colspan="4" class="muted">No downloads yet.</td></tr>`;
   } catch (e) {
-    $("jobs").innerHTML = `<tr><td colspan="4" class="failed">${esc(e.message)}</td></tr>`;
+    $("jobs").innerHTML = `<tr><td colspan="4" class="failed">Can't reach TubeGrab: ${esc(e.message)}</td></tr>`;
   }
 }
 
@@ -75,7 +93,7 @@ async function del(id) {
 
 $("f").onsubmit = async (e) => {
   e.preventDefault();
-  $("msg").textContent = "";
+  $("msg").textContent = ""; $("msg").className = "";
   try {
     const r = await api("/api/jobs", {
       method: "POST",
@@ -84,13 +102,13 @@ $("f").onsubmit = async (e) => {
     });
     const j = await r.json();
     if (!r.ok) { $("msg").textContent = j.error; $("msg").className = "failed"; return; }
-    $("msg").textContent = r.status === 200 ? "Already downloaded/in progress." : "Queued.";
-    $("msg").className = "";
+    $("msg").textContent = r.status === 200 ? "Already in the list." : "Added.";
     $("url").value = "";
     refresh();
   } catch (err) { $("msg").textContent = err.message; $("msg").className = "failed"; }
 };
 
+loadInfo();
 refresh();
 setInterval(refresh, 2000);
 </script>
