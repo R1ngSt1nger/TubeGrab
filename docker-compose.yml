@@ -11,15 +11,21 @@ services:
     environment:
       TZ: Australia/Melbourne
     ports:
-      # LAN only: the router does not forward this port. Do not add to Pangolin.
-      - "${HOST_PORT:-8090}:8000"
+      # LAN only: the router does not forward this port, and it is NOT behind
+      # Pangolin. Set BIND_IP=192.168.88.5 in .env to listen on that address only.
+      - "${BIND_IP:-0.0.0.0}:${HOST_PORT:-8090}:8000"
     volumes:
       - ./data/downloads:/data/downloads
     networks:
       - tubegrab_network
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 networks:
-  # Private network shared with TopGreen. TopGreen will join it later as an
-  # external network and call this service at http://tubegrab:8000
+  # Private network shared with TopGreen. TubeGrab creates it; TopGreen joins it
+  # as an external network and calls this service at http://tubegrab:8000
   tubegrab_network:
     name: tubegrab_network

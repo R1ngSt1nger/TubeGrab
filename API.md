@@ -2,7 +2,7 @@
 
 This is the agreed interface between **TubeGrab** and **TopGreen**. TubeGrab builds to this contract, and the TopGreen integration codes against it. Interactive docs are also served at `/docs` once the service is running.
 
-> Status: implemented (build steps 3 and 4).
+> Status: implemented (v1).
 
 ## Basics
 
