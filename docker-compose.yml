@@ -1,0 +1,25 @@
+services:
+  tubegrab:
+    build: .
+    image: tubegrab:latest
+    container_name: tubegrab
+    restart: unless-stopped
+    user: "${PUID:-1000}:${PGID:-1000}"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      TZ: Australia/Melbourne
+    ports:
+      # LAN only: the router does not forward this port. Do not add to Pangolin.
+      - "${HOST_PORT:-8090}:8000"
+    volumes:
+      - ./data/downloads:/data/downloads
+    networks:
+      - tubegrab_network
+
+networks:
+  # Private network shared with TopGreen. TopGreen will join it later as an
+  # external network and call this service at http://tubegrab:8000
+  tubegrab_network:
+    name: tubegrab_network
