@@ -18,7 +18,9 @@
 <form id="f">
   <input id="url" size="60" placeholder="Paste a YouTube video link" required autofocus>
   <button>Download</button>
-  <span id="msg"></span>
+  <span id="msg"></span><br>
+  <small>Optional clip: from <input id="start" size="7" placeholder="0:00"> to
+  <input id="end" size="7" placeholder="end"> <span class="muted">(e.g. 1:15 or 75)</span></small>
 </form>
 <p id="info" class="muted"></p>
 
@@ -44,8 +46,18 @@ async function api(path, opts = {}) {
   return r;
 }
 
+// "1:15" -> 75, "1:02:05" -> 3725, "75" -> 75, "" -> null
+function seconds(text) {
+  text = text.trim();
+  if (!text) return null;
+  if (!/^\d+(\.\d+)?$|^\d+(:\d{1,2}){1,2}(\.\d+)?$/.test(text)) throw new Error(`"${text}" isn't a time like 1:15 or 75`);
+  return text.split(":").reduce((acc, part) => acc * 60 + parseFloat(part), 0);
+}
+const clipText = (j) => (j.start_seconds == null && j.end_seconds == null) ? "" :
+  ` · clip ${mins(j.start_seconds || 0) || "0:00"}–${j.end_seconds != null ? mins(j.end_seconds) : "end"}`;
+
 const mb = (b) => b ? (b / 1e6).toFixed(1) + " MB" : "";
-const mins = (s) => s ? Math.floor(s / 60) + ":" + String(Math.round(s % 60)).padStart(2, "0") : "";
+const mins = (s) => s ? Math.floor(s / 60) + ":" + String(Math.floor(s % 60)).padStart(2, "0") : "";
 const time = (iso) => iso ? new Date(iso).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" }) : "";
 
 function statusCell(j) {
@@ -73,7 +85,7 @@ async function refresh() {
     const { jobs } = await (await api("/api/jobs")).json();
     $("jobs").innerHTML = jobs.length ? jobs.map(j => `
       <tr>
-        <td>${j.title ? esc(j.title) + "<br>" : ""}<small>${esc(j.url)}${j.duration_seconds ? " · " + mins(j.duration_seconds) : ""}${j.height ? " · " + j.height + "p" : ""}</small></td>
+        <td>${j.title ? esc(j.title) + "<br>" : ""}<small>${esc(j.url)}${clipText(j)}${j.duration_seconds ? " · " + mins(j.duration_seconds) : ""}${j.height ? " · " + j.height + "p" : ""}</small></td>
         <td class="${j.status}">${statusCell(j)}</td>
         <td>${mb(j.filesize_bytes)}</td>
         <td style="white-space:nowrap">
@@ -98,12 +110,12 @@ $("f").onsubmit = async (e) => {
     const r = await api("/api/jobs", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url: $("url").value }),
+      body: JSON.stringify({ url: $("url").value, start_seconds: seconds($("start").value), end_seconds: seconds($("end").value) }),
     });
     const j = await r.json();
     if (!r.ok) { $("msg").textContent = j.error; $("msg").className = "failed"; return; }
     $("msg").textContent = r.status === 200 ? "Already in the list." : "Added.";
-    $("url").value = "";
+    $("url").value = ""; $("start").value = ""; $("end").value = "";
     refresh();
   } catch (err) { $("msg").textContent = err.message; $("msg").className = "failed"; }
 };

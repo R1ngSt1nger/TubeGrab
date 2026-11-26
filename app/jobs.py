@@ -53,6 +53,13 @@ class Job:
     finished_at: datetime | None = None
     path: Path | None = None
     cancelled: bool = False
+    # v1.1 clips, as asked for (None = not set)
+    start_seconds: float | None = None
+    end_seconds: float | None = None
+
+    @property
+    def clip(self) -> media.Clip:
+        return media.Clip(self.start_seconds or 0.0, self.end_seconds)
 
     @property
     def expires_at(self) -> datetime | None:
@@ -76,6 +83,8 @@ class Job:
             "file_url": f"/api/jobs/{self.id}/file" if self.status == "done" else None,
             "error_code": self.error_code,
             "error": self.error,
+            "start_seconds": self.start_seconds,
+            "end_seconds": self.end_seconds,
             "created_at": iso(self.created_at),
             "finished_at": iso(self.finished_at),
             "expires_at": iso(self.expires_at),
@@ -100,18 +109,22 @@ class JobStore:
 
     # --- commands ----------------------------------------------------------
 
-    def submit(self, video_id: str) -> tuple[Job, bool]:
-        """Return (job, created). Re-uses a live job for the same video."""
+    def submit(self, video_id: str, start: float | None = None,
+               end: float | None = None) -> tuple[Job, bool]:
+        """Return (job, created). Re-uses a live job for the same video and clip."""
+        clip = media.Clip(start or 0.0, end)
         with self._lock:
             for job in reversed(self._jobs.values()):
-                if job.video_id != video_id or job.status == "failed":
+                if job.video_id != video_id or job.clip != clip or job.status == "failed":
                     continue
                 if job.status != "done" or (job.path and job.path.is_file()):
                     return job, False
-            job = Job(id=secrets.token_hex(5), url=canonical_url(video_id), video_id=video_id)
+            job = Job(id=secrets.token_hex(5), url=canonical_url(video_id), video_id=video_id,
+                      start_seconds=start, end_seconds=end)
             self._jobs[job.id] = job
             self._trim()
-        log.info("Job %s queued for %s", job.id, job.url)
+        log.info("Job %s queued for %s%s", job.id, job.url,
+                 "" if clip.whole else f" (clip {clip.tag()})")
         self._pool.submit(self._run, job)
         return job, True
 
@@ -191,6 +204,9 @@ class JobStore:
         def on_meta(info: dict) -> None:
             job.title = info.get("title")
             job.duration = info.get("duration")
+            if job.duration and not job.clip.whole:  # report the clip's length
+                end = min(job.end_seconds or job.duration, job.duration)
+                job.duration = max(round(end - (job.start_seconds or 0), 1), 0)
             job.width = info.get("width")
             job.height = info.get("height")
 
@@ -208,7 +224,7 @@ class JobStore:
 
         try:
             result = media.download(job.url, on_meta=on_meta, on_progress=on_progress,
-                                    on_processing=on_processing)
+                                    on_processing=on_processing, clip=job.clip)
         except Cancelled:
             log.info("Job %s cancelled", job.id)
             return

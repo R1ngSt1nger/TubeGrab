@@ -1,6 +1,8 @@
 # TubeGrab
 
-A small self-hosted service that downloads a YouTube video and saves it as an MP4 (H.264 video + AAC audio, faststart) that plays in any browser.
+A small self-hosted service that downloads a YouTube video (or just a clip of it) and saves it as an MP4 (H.264 video + AAC audio, faststart) that plays in any browser.
+
+**Version 1.1.** It adds clips: send `start_seconds` and `end_seconds` and only that part is downloaded.
 
 It exists for **TopGreen**: work IT blocks YouTube embeds in the classroom, so TopGreen hands TubeGrab a YouTube link, TubeGrab downloads it, and TopGreen fetches the MP4 and plays it from its own server. There's also a basic web page for occasional manual downloads.
 
@@ -61,6 +63,8 @@ After editing `.env`, run `docker compose up -d` to apply.
 
 Open http://192.168.88.5:8090, paste a YouTube link and click **Download**.
 
+To keep only part of the video, fill in **from** and/or **to** under the box, as `1:15` or `75` (seconds). Leave **to** empty to go to the end. The list shows the clip's times, and the saved file's name includes them, e.g. `Title (1m15s-1m50s).mp4`.
+
 The list shows each job's progress. Once a job is done, use **Save MP4** to download the file or **Play** to watch it in the browser. Files are kept for `RETENTION_HOURS`, and the page shows when each one expires.
 
 ---
@@ -71,12 +75,12 @@ Full details, every field and all error codes are in [API.md](API.md).
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/api/jobs` | `{"url": "..."}`. Returns the job (`202` if new, `200` if this video already has a job) |
+| `POST` | `/api/jobs` | `{"url": "..."}`, optionally with `"start_seconds"` and `"end_seconds"` for a clip. Returns the job (`202` if new, `200` if this video and clip already have a job) |
 | `GET` | `/api/jobs/{id}` | Status: `queued`, `downloading` (with `progress` %), `processing`, `done` or `failed` (with `error_code` and `error`) |
 | `GET` | `/api/jobs/{id}/file` | The MP4 (`video/mp4`, filename taken from the video title, supports Range requests) |
 | `DELETE` | `/api/jobs/{id}` | Deletes the file and job, and cancels the download if it's still running |
 | `GET` | `/api/jobs` | Recent jobs, newest first |
-| `GET` | `/api/info` | Limits and yt-dlp version |
+| `GET` | `/api/info` | Limits, version, yt-dlp version and `"clips": true` |
 | `GET` | `/health` | `200 {"status":"ok"}` (never needs a key) |
 
 ### curl walkthrough
@@ -98,6 +102,9 @@ while :; do
   sleep 2
 done
 echo "$J" | jq '{title, duration_seconds, height, filesize_bytes, error_code, error}'
+
+# (Clip instead: add the times, e.g. 1:15 to 1:50:
+#   -d '{"url":"https://www.youtube.com/watch?v=VIDEO_ID","start_seconds":75,"end_seconds":110}' )
 
 # 3. Download the MP4
 curl -s -H "$H" -o video.mp4 $B/api/jobs/$ID/file
@@ -197,10 +204,11 @@ Each failure is logged as `Job <id> failed [<error_code>]. yt-dlp said: <origina
 ## How it works
 
 1. `POST /api/jobs` checks the URL, then queues a job. A worker pool runs at most `MAX_CONCURRENT` jobs at once.
-2. yt-dlp reads the video's details first. Live streams, videos over the duration limit and estimates over the size limit are rejected before anything downloads.
+2. yt-dlp reads the video's details first. Live streams, videos (or clips) over the duration limit, estimates over the size limit and clips that start after the video ends are rejected before anything downloads.
 3. yt-dlp downloads YouTube's native **H.264 (avc1) + AAC (m4a)** streams at up to `MAX_HEIGHT`, into a private temp folder (`data/downloads/.tmp`). The size limit is also enforced while downloading.
 4. ffmpeg copies those streams into an MP4 with `+faststart` (seconds, no quality loss). Only if YouTube offers no H.264 does it re-encode to H.264/AAC instead (slower).
-5. The finished file is moved to `data/downloads/<video_id>.mp4`.
+   **Clips:** yt-dlp fetches only that section, and its ffmpeg run re-encodes the clip to H.264/AAC so it starts exactly at the requested time.
+5. The finished file is moved to `data/downloads/<video_id>.mp4`, or `<video_id>_<start>-<end>.mp4` for a clip.
 6. A cleanup thread deletes jobs and files after `RETENTION_HOURS`, plus files left from before a restart and abandoned temp folders.
 
 Files:

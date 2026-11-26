@@ -39,17 +39,34 @@ class MediaCheck:
     width: int | None
     height: int | None
     faststart: bool
+    duration: float | None = None
 
     @property
     def browser_ok(self) -> bool:
         return self.video_codec == "h264" and self.audio_codec in ("aac", None)
 
 
+@dataclass(frozen=True)
+class Clip:
+    """Part of a video to keep. end=None means "to the end"."""
+    start: float = 0.0
+    end: float | None = None
+
+    @property
+    def whole(self) -> bool:
+        return not self.start and self.end is None
+
+    def tag(self) -> str:
+        """For file names: 75-110, 75-end, 75.5-110"""
+        end = f"{self.end:g}" if self.end is not None else "end"
+        return f"{self.start:g}-{end}"
+
+
 @dataclass
 class Result:
     video_id: str
     title: str
-    duration: int | None
+    duration: float | None
     path: Path
     size: int
     reencoded: bool
@@ -73,11 +90,17 @@ def format_selector(max_height: int) -> str:
 
 def probe(path: Path) -> MediaCheck:
     out = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,codec_name,width,height",
+        ["ffprobe", "-v", "error", "-show_entries",
+         "stream=codec_type,codec_name,width,height:format=duration",
          "-of", "json", str(path)],
         capture_output=True, text=True, check=True,
     ).stdout
-    streams = json.loads(out).get("streams", [])
+    data = json.loads(out)
+    streams = data.get("streams", [])
+    try:
+        duration = float(data.get("format", {}).get("duration"))
+    except (TypeError, ValueError):
+        duration = None
     v = next((s for s in streams if s.get("codec_type") == "video"), {})
     a = next((s for s in streams if s.get("codec_type") == "audio"), {})
     return MediaCheck(
@@ -86,6 +109,7 @@ def probe(path: Path) -> MediaCheck:
         width=v.get("width"),
         height=v.get("height"),
         faststart=has_faststart(path),
+        duration=duration,
     )
 
 
@@ -130,7 +154,7 @@ def finalise(src: Path, dst: Path, max_height: int,
     if src_check.browser_ok and not force_reencode:
         # Already H.264/AAC: just remux with the moov atom at the front.
         run_ffmpeg(["-i", str(src), "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
-                    "-movflags", "+faststart", str(dst)])
+                    "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", str(dst)])
         return False, src_check
 
     log.warning("Not H.264/AAC, re-encoding (this is slower): video=%s audio=%s",
@@ -142,7 +166,7 @@ def finalise(src: Path, dst: Path, max_height: int,
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
         "-profile:v", "high", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "160k", "-ac", "2",
-        "-movflags", "+faststart", str(dst),
+        "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", str(dst),
     ])
     return True, src_check
 
@@ -156,8 +180,12 @@ class Progress:
     """
 
     def __init__(self, requested: list[dict], on_progress: Callable[[float], None],
-                 max_bytes: int | None = None):
-        self.expected = [f.get("filesize") or f.get("filesize_approx") or 0 for f in requested] or [0]
+                 max_bytes: int | None = None, fraction: float = 1.0):
+        # fraction < 1 for clips: only part of each stream is downloaded, all in
+        # one ffmpeg run, so treat it as a single file of the combined size.
+        self.single = fraction < 1.0
+        sizes = [(f.get("filesize") or f.get("filesize_approx") or 0) * fraction for f in requested]
+        self.expected = ([sum(sizes)] if self.single else sizes) or [0]
         self.on_progress = on_progress
         self.max_bytes = max_bytes
         self.done_files: dict[str, int] = {}
@@ -168,6 +196,8 @@ class Progress:
         name = d.get("filename") or ""
         got = d.get("downloaded_bytes") or 0
         total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+        if self.single and not total:  # clip: estimate from the expected size
+            total = int(self.expected[0])
         # Size limit, enforced while downloading (estimates can be missing or wrong)
         self.bytes_per_file[name] = max(got, total if d.get("status") == "finished" else 0)
         downloaded = sum(self.bytes_per_file.values())
@@ -200,19 +230,49 @@ def too_large(size: float, limit: int, partial: bool = False) -> MediaError:
     return MediaError("too_large", f"Video is too large ({shown}). The limit is {fmt_size(limit)}.")
 
 
-def check_limits(info: dict, max_duration: int | None, max_bytes: int | None) -> None:
-    """Reject before downloading anything, where the metadata lets us."""
+def fmt_clock(seconds: float) -> str:
+    """75 -> '1:15', 3725 -> '1:02:05'"""
+    t = int(round(seconds))
+    h, m, sec = t // 3600, t // 60 % 60, t % 60
+    return f"{h}:{m:02d}:{sec:02d}" if h else f"{m}:{sec:02d}"
+
+
+def check_limits(info: dict, max_duration: int | None, max_bytes: int | None,
+                 clip: Clip = Clip()) -> tuple[Clip, float]:
+    """Reject before downloading anything, where the metadata lets us.
+
+    Returns (clip with its end clamped to the video's length,
+             fraction of the video that will be downloaded).
+    """
     if info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming", "post_live"):
         raise MediaError("live", "Live streams and upcoming premieres can't be downloaded.")
     duration = info.get("duration")
-    if max_duration and duration and duration > max_duration:
-        raise MediaError("too_long",
-                         f"Video is too long ({fmt_minutes(duration)}). The limit is {fmt_minutes(max_duration)}.")
+
+    fraction = 1.0
+    length = duration
+    if not clip.whole and duration:
+        if clip.start >= duration:
+            raise MediaError(
+                "clip_out_of_range",
+                f"The start time ({fmt_clock(clip.start)}) is after the end of the video "
+                f"({fmt_clock(duration)}).")
+        if clip.end is not None and clip.end >= duration:
+            clip = Clip(clip.start, None)  # past the end: just stop at the end
+        length = (clip.end if clip.end is not None else duration) - clip.start
+        fraction = max(min(length / duration, 1.0), 0.0)
+
+    if max_duration and length and length > max_duration:
+        what = "Video" if clip.whole else "Clip"
+        raise MediaError(
+            "too_long",
+            f"{what} is too long ({fmt_minutes(length)}). The limit is {fmt_minutes(max_duration)}.")
     requested = info.get("requested_formats") or [info]
     sizes = [f.get("filesize") or f.get("filesize_approx") for f in requested]
-    if max_bytes and all(sizes) and sum(sizes) > max_bytes:
-        raise MediaError("too_large",
-                         f"Video is too large ({fmt_size(sum(sizes))}). The limit is {fmt_size(max_bytes)}.")
+    if max_bytes and all(sizes) and sum(sizes) * fraction > max_bytes:
+        raise MediaError(
+            "too_large",
+            f"Video is too large ({fmt_size(sum(sizes) * fraction)}). The limit is {fmt_size(max_bytes)}.")
+    return clip, fraction
 
 
 def download(
@@ -224,12 +284,14 @@ def download(
     on_processing: Callable[[], None] = _noop,
     max_duration: int | None = MAX_DURATION_MINUTES * 60,
     max_bytes: int | None = MAX_FILESIZE_MB * 1024 * 1024,
+    clip: Clip = Clip(),
 ) -> Result:
     """Download `url` (a canonical single-video URL) to DOWNLOAD_DIR/<id>.mp4.
 
     on_meta(info)     - called once metadata is known (title, duration, ...)
     on_progress(pct)  - download progress 0-99
     on_processing()   - download finished, ffmpeg muxing/converting now
+    clip              - only download this part (start/end seconds)
     """
     # Private temp folder per download; removed afterwards whatever happens.
     work = TMP_DIR / uuid.uuid4().hex
@@ -251,10 +313,23 @@ def download(
             requested = info.get("requested_formats") or [info]
             log.info("yt-dlp picked format %s (%s), duration %ss", info.get("format_id"),
                      info.get("format"), info.get("duration"))
-            check_limits(info, max_duration, max_bytes)
+            clip, fraction = check_limits(info, max_duration, max_bytes, clip)
+
+            if not clip.whole:
+                # Fetch only this section and cut exactly at the times. With
+                # force_keyframes_at_cuts yt-dlp's ffmpeg run re-encodes the clip,
+                # so tell it to produce H.264/AAC directly.
+                end = clip.end if clip.end is not None else float("inf")
+                ydl.params["download_ranges"] = yt_dlp.utils.download_range_func(None, [(clip.start, end)])
+                ydl.params["force_keyframes_at_cuts"] = True
+                ydl.params["external_downloader_args"] = {"ffmpeg_o": [
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "160k",
+                ]}
+                log.info("Clip %s (%.0f%% of the video)", clip.tag(), fraction * 100)
 
             # Pass 2: download what was chosen.
-            progress = Progress(requested, on_progress, max_bytes)
+            progress = Progress(requested, on_progress, max_bytes, fraction)
             ydl.add_progress_hook(progress.hook)
             ydl.add_postprocessor_hook(lambda d: on_processing() if d.get("status") == "started" else None)
             info = ydl.process_ie_result(info, download=True)
@@ -266,7 +341,8 @@ def download(
             raise RuntimeError("yt-dlp finished but produced no file")
         src = max(sources, key=lambda p: p.stat().st_size)
 
-        final = DOWNLOAD_DIR / f"{video_id}.mp4"
+        name = f"{video_id}.mp4" if clip.whole else f"{video_id}_{clip.tag()}.mp4"
+        final = DOWNLOAD_DIR / name
         tmp_final = work / "final.mp4"
         reencoded, _ = finalise(src, tmp_final, max_height, force_reencode)
         if max_bytes and tmp_final.stat().st_size > max_bytes:  # e.g. after a re-encode
@@ -281,7 +357,8 @@ def download(
         return Result(
             video_id=video_id,
             title=info.get("title") or video_id,
-            duration=info.get("duration"),
+            duration=(info.get("duration") if clip.whole
+                      else round(check.duration, 1) if check.duration else None),
             path=final,
             size=size,
             reencoded=reencoded,

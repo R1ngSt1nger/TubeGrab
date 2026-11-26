@@ -9,6 +9,7 @@ import shutil
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 import yt_dlp
 from fastapi import APIRouter, Depends, FastAPI, Request
@@ -23,6 +24,7 @@ from app.urls import UrlError, parse_video_id
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("tubegrab")
 
+VERSION = "1.1"
 STATIC = Path(__file__).parent / "static"
 store = JobStore(config.MAX_CONCURRENT)
 
@@ -32,7 +34,7 @@ async def lifespan(_app: FastAPI):
     config.DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
     shutil.rmtree(config.TMP_DIR, ignore_errors=True)  # leftovers from an interrupted download
     log.info(
-        "TubeGrab started. yt-dlp %s | downloads in %s | max %sp, %s min, %s MB | "
+        "TubeGrab " + VERSION + " started. yt-dlp %s | downloads in %s | max %sp, %s min, %s MB | "
         "%s at once | keep %sh | API key %s",
         yt_dlp.version.__version__, config.DOWNLOAD_DIR, config.MAX_HEIGHT,
         config.MAX_DURATION_MINUTES, config.MAX_FILESIZE_MB, config.MAX_CONCURRENT,
@@ -54,7 +56,7 @@ async def lifespan(_app: FastAPI):
     stop.set()
 
 
-app = FastAPI(title="TubeGrab", version="1", lifespan=lifespan,
+app = FastAPI(title="TubeGrab", version=VERSION, lifespan=lifespan,
               description="YouTube to MP4 (H.264/AAC) downloader. See API.md.")
 
 
@@ -101,6 +103,41 @@ api = APIRouter(prefix="/api", dependencies=[Depends(require_key)])
 
 class JobIn(BaseModel):
     url: str
+    # v1.1 clips. Typed loosely so bad values give invalid_clip, not bad_request.
+    start_seconds: Any = None
+    end_seconds: Any = None
+
+
+def parse_clip(start: Any, end: Any) -> tuple[float | None, float | None]:
+    """Validate clip times; rounded to 0.1 s. Raises ApiError(400, invalid_clip)."""
+    def num(value: Any, name: str) -> float | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value \
+                or value in (float("inf"), float("-inf")):
+            raise ApiError(400, "invalid_clip", f"{name} must be a number of seconds.")
+        if value < 0:
+            raise ApiError(400, "invalid_clip", f"{name} can't be negative.")
+        return round(float(value), 1)
+
+    s = num(start, "The start time")
+    e = num(end, "The end time")
+    if e is not None and e <= (s or 0):
+        raise ApiError(400, "invalid_clip", "The end time must be after the start time.")
+    # Keep whole seconds as ints in the JSON (75, not 75.0)
+    tidy = lambda x: int(x) if x is not None and x == int(x) else x  # noqa: E731
+    return tidy(s), tidy(e)
+
+
+def clip_label(start: float | None, end: float | None) -> str:
+    """(75, 110) -> '1m15s-1m50s'"""
+    def t(x: float) -> str:
+        x = round(x, 1)
+        h, rem = divmod(x, 3600)
+        m, sec = divmod(rem, 60)
+        out = (f"{int(h)}h" if h else "") + (f"{int(m)}m" if m or h else "")
+        return out + (f"{sec:g}s" if sec or not out else "")
+    return f"{t(start or 0)}-{t(end) if end is not None else 'end'}"
 
 
 def get_job_or_404(job_id: str):
@@ -126,6 +163,8 @@ def info() -> dict:
         "max_concurrent": config.MAX_CONCURRENT,
         "auth_required": bool(config.API_KEY),
         "yt_dlp_version": yt_dlp.version.__version__,
+        "version": VERSION,
+        "clips": True,
     }
 
 
@@ -135,7 +174,8 @@ def create_job(body: JobIn) -> JSONResponse:
         video_id = parse_video_id(body.url)
     except UrlError as e:
         raise ApiError(400, e.code, e.message) from None
-    job, created = store.submit(video_id)
+    start, end = parse_clip(body.start_seconds, body.end_seconds)
+    job, created = store.submit(video_id, start, end)
     if not created:
         log.info("Job %s re-used for %s", job.id, video_id)
     return JSONResponse(job.to_dict(), status_code=202 if created else 200)
@@ -158,9 +198,12 @@ def get_file(job_id: str, inline: int = 0) -> FileResponse:
         raise ApiError(409, "not_ready", "The video isn't finished downloading yet.")
     if not job.path or not job.path.is_file():
         raise ApiError(404, "not_found", "The file has expired or been deleted.")
+    title = job.title
+    if not job.clip.whole:
+        title = f"{title or job.video_id} ({clip_label(job.start_seconds, job.end_seconds)})"
     return FileResponse(
         job.path, media_type="video/mp4",
-        filename=safe_filename(job.title, job.video_id),
+        filename=safe_filename(title, job.video_id),
         content_disposition_type="inline" if inline else "attachment",
     )
 
@@ -179,7 +222,7 @@ app.include_router(api)
 
 @app.get("/health")
 def health() -> dict:
-    return {"status": "ok", "yt_dlp_version": yt_dlp.version.__version__}
+    return {"status": "ok", "version": VERSION, "yt_dlp_version": yt_dlp.version.__version__}
 
 
 @app.get("/", include_in_schema=False)
