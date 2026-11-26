@@ -2,7 +2,7 @@
 
 This is the agreed interface between **TubeGrab** and **TopGreen**. TubeGrab builds to this contract, and the TopGreen integration codes against it. Interactive docs are also served at `/docs` once the service is running.
 
-> Status: **design, agreed before build.** The endpoints are implemented in build steps 3 to 5. Step 1 only has `/health`.
+> Status: implemented in build step 3. Step 4 adds the YouTube-specific failure codes (`private`, `too_long`, `bot_check`, etc.). Until then those failures come back as `download_failed`.
 
 ## Basics
 
@@ -18,6 +18,7 @@ This is the agreed interface between **TubeGrab** and **TopGreen**. TubeGrab bui
 - If `API_KEY` is **blank** (the default), no key is checked.
 - **TopGreen should always send the header** when it has a key configured. A key that isn't required is simply ignored, so switching auth on later needs no code changes.
 - `/health` never needs a key, so Docker healthchecks work.
+- The web UI asks for the key once and stores it in a `tubegrab_key` cookie, which the API also accepts, so plain download links work in the browser.
 
 ## Downloads are jobs
 
@@ -62,8 +63,8 @@ Limits and versions, so TopGreen knows what to expect.
 ### `POST /api/jobs`
 Request: `{"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"}`
 
-- `202` returns the job object (below), normally with `status: "queued"`.
-- If the **same video** (same YouTube video ID) already has a job that isn't `failed` and its file still exists, the **existing job** is returned instead of downloading it again. TopGreen doesn't need to treat this case differently.
+- `202` returns the new job object (below), normally with `status: "queued"`.
+- If the **same video** (same YouTube video ID) already has a job that isn't `failed` and its file still exists, the **existing job** is returned with `200` instead of downloading it again. TopGreen can treat `200` and `202` the same.
 - URL problems are rejected straight away with `400` and an error object. Examples: `invalid_url` for a non-YouTube URL, `playlist_only` for a playlist link with no video in it.
 - A playlist URL that also points to a video (`watch?v=...&list=...`) downloads just that video.
 
@@ -97,10 +98,11 @@ Request: `{"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"}`
 ### `GET /api/jobs/{id}/file`
 - `200`, streamed, with `Content-Type: video/mp4` and `Content-Disposition: attachment; filename="<title>.mp4"`.
 - Supports HTTP `Range` requests, so a browser can seek in it.
+- Add `?inline=1` to get `Content-Disposition: inline`, which lets a browser play it in a tab.
 - `409 not_ready` if the job isn't `done`. `404 not_found` if the ID is unknown or the file has expired.
 
 ### `DELETE /api/jobs/{id}`
-Deletes the file and the job. Returns `204`, or `404` if the job doesn't exist (safe to ignore).
+Deletes the file and the job. Returns `204`, or `404` if the job doesn't exist (safe to ignore). If the job is still downloading, the download is cancelled.
 
 ### `GET /api/jobs`
 Lists recent jobs, newest first: `{"jobs": [ ...job objects... ]}`. The manual web UI uses this.
@@ -118,6 +120,7 @@ HTTP errors return `{"error_code": "...", "error": "..."}`.
 |---|---|---|
 | `invalid_url` | POST 400 | Not a YouTube video URL. |
 | `playlist_only` | POST 400 | That's a playlist link. Paste the link to a single video. |
+| `bad_request` | POST 400 | Send JSON like {"url": "https://youtu.be/..."}. |
 | `unauthorized` | any `/api` 401 | Missing or wrong API key. |
 | `not_found` | 404 | No such job (it may have expired). |
 | `not_ready` | `/file` 409 | The video isn't finished downloading yet. |

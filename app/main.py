@@ -1,103 +1,173 @@
-"""TubeGrab - step 2: health check + a bare page that downloads one video
-as a browser-friendly MP4 (H.264/AAC, faststart).
+"""TubeGrab HTTP app: JSON job API (see API.md) + a minimal web page."""
 
-The download runs synchronously in this step (the page waits until it's done).
-Background jobs and the JSON API come in step 3.
-"""
+from __future__ import annotations
 
-import html
 import logging
 import re
+import secrets
 import shutil
+from contextlib import asynccontextmanager
+from pathlib import Path
 
 import yt_dlp
-from fastapi import FastAPI, Form, HTTPException
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi import APIRouter, Depends, FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, Response
+from pydantic import BaseModel
 
-from app import media
-from app.media import DOWNLOAD_DIR, MAX_HEIGHT, TMP_DIR
+from app import config
+from app.jobs import JobStore
+from app.urls import UrlError, parse_video_id
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("tubegrab")
 
-app = FastAPI(title="TubeGrab")
-
-# Finished files are named <youtube-video-id>.mp4
-FILE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{6,20}\.mp4$")
-
-PAGE = """<!doctype html>
-<html><head><meta charset="utf-8"><title>TubeGrab</title></head>
-<body>
-<h1>TubeGrab</h1>
-<form method="post" action="/download">
-  <input name="url" size="60" placeholder="https://www.youtube.com/watch?v=..." required>
-  <button type="submit">Download</button><br>
-  <label><input type="checkbox" name="force_reencode" value="1"> Force re-encode (testing the fallback)</label>
-</form>
-<p><small>Step 2: the page waits until the download finishes.</small></p>
-{body}
-</body></html>"""
+STATIC = Path(__file__).parent / "static"
+store = JobStore(config.MAX_CONCURRENT)
 
 
-@app.on_event("startup")
-def startup() -> None:
-    DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    shutil.rmtree(TMP_DIR, ignore_errors=True)  # leftovers from an interrupted download
-    log.info("TubeGrab started. yt-dlp %s, downloads in %s, max height %sp",
-             yt_dlp.version.__version__, DOWNLOAD_DIR, MAX_HEIGHT)
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    config.DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(config.TMP_DIR, ignore_errors=True)  # leftovers from an interrupted download
+    log.info(
+        "TubeGrab started. yt-dlp %s | downloads in %s | max %sp, %s min, %s MB | "
+        "%s at once | keep %sh | API key %s",
+        yt_dlp.version.__version__, config.DOWNLOAD_DIR, config.MAX_HEIGHT,
+        config.MAX_DURATION_MINUTES, config.MAX_FILESIZE_MB, config.MAX_CONCURRENT,
+        config.RETENTION_HOURS, "required" if config.API_KEY else "off",
+    )
+    yield
 
+
+app = FastAPI(title="TubeGrab", version="1", lifespan=lifespan,
+              description="YouTube to MP4 (H.264/AAC) downloader. See API.md.")
+
+
+# --- errors: always {"error_code": ..., "error": ...} ----------------------------
+
+class ApiError(Exception):
+    def __init__(self, status: int, code: str, message: str):
+        self.status, self.code, self.message = status, code, message
+
+
+@app.exception_handler(ApiError)
+async def api_error_handler(_req: Request, exc: ApiError) -> JSONResponse:
+    return JSONResponse({"error_code": exc.code, "error": exc.message}, status_code=exc.status)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_handler(_req: Request, _exc: RequestValidationError) -> JSONResponse:
+    return JSONResponse(
+        {"error_code": "bad_request", "error": 'Send JSON like {"url": "https://youtu.be/..."}.'},
+        status_code=400,
+    )
+
+
+@app.exception_handler(Exception)
+async def unexpected_handler(_req: Request, exc: Exception) -> JSONResponse:
+    log.exception("Unhandled error: %s", exc)
+    return JSONResponse({"error_code": "internal", "error": "Something went wrong in TubeGrab. Check its logs."},
+                        status_code=500)
+
+
+# --- optional API key ---------------------------------------------------------
+
+def require_key(request: Request) -> None:
+    if not config.API_KEY:
+        return
+    # Header for TopGreen/curl; cookie so the web page's plain download links work.
+    given = request.headers.get("x-api-key") or request.cookies.get("tubegrab_key") or ""
+    if not secrets.compare_digest(given.encode(), config.API_KEY.encode()):
+        raise ApiError(401, "unauthorized", "Missing or wrong API key.")
+
+
+api = APIRouter(prefix="/api", dependencies=[Depends(require_key)])
+
+
+class JobIn(BaseModel):
+    url: str
+
+
+def get_job_or_404(job_id: str):
+    job = store.get(job_id)
+    if not job:
+        raise ApiError(404, "not_found", "No such job (it may have expired).")
+    return job
+
+
+def safe_filename(title: str | None, fallback: str) -> str:
+    name = re.sub(r'[\x00-\x1f\x7f<>:"/\\|?*]+', " ", title or "").strip(" .")
+    name = re.sub(r"\s+", " ", name)[:150].strip()
+    return f"{name or fallback}.mp4"
+
+
+@api.get("/info")
+def info() -> dict:
+    return {
+        "max_height": config.MAX_HEIGHT,
+        "max_duration_seconds": config.MAX_DURATION_MINUTES * 60,
+        "max_filesize_bytes": config.MAX_FILESIZE_MB * 1024 * 1024,
+        "retention_hours": config.RETENTION_HOURS,
+        "max_concurrent": config.MAX_CONCURRENT,
+        "auth_required": bool(config.API_KEY),
+        "yt_dlp_version": yt_dlp.version.__version__,
+    }
+
+
+@api.post("/jobs")
+def create_job(body: JobIn) -> JSONResponse:
+    try:
+        video_id = parse_video_id(body.url)
+    except UrlError as e:
+        raise ApiError(400, e.code, e.message) from None
+    job, created = store.submit(video_id)
+    if not created:
+        log.info("Job %s re-used for %s", job.id, video_id)
+    return JSONResponse(job.to_dict(), status_code=202 if created else 200)
+
+
+@api.get("/jobs")
+def list_jobs() -> dict:
+    return {"jobs": [j.to_dict() for j in store.list()]}
+
+
+@api.get("/jobs/{job_id}")
+def get_job(job_id: str) -> dict:
+    return get_job_or_404(job_id).to_dict()
+
+
+@api.get("/jobs/{job_id}/file")
+def get_file(job_id: str, inline: int = 0) -> FileResponse:
+    job = get_job_or_404(job_id)
+    if job.status != "done":
+        raise ApiError(409, "not_ready", "The video isn't finished downloading yet.")
+    if not job.path or not job.path.is_file():
+        raise ApiError(404, "not_found", "The file has expired or been deleted.")
+    return FileResponse(
+        job.path, media_type="video/mp4",
+        filename=safe_filename(job.title, job.video_id),
+        content_disposition_type="inline" if inline else "attachment",
+    )
+
+
+@api.delete("/jobs/{job_id}", status_code=204)
+def delete_job(job_id: str) -> Response:
+    if not store.delete(job_id):
+        raise ApiError(404, "not_found", "No such job (it may have expired).")
+    return Response(status_code=204)
+
+
+app.include_router(api)
+
+
+# --- health + web page ----------------------------------------------------------
 
 @app.get("/health")
 def health() -> dict:
     return {"status": "ok", "yt_dlp_version": yt_dlp.version.__version__}
 
 
-@app.get("/", response_class=HTMLResponse)
-def index() -> str:
-    return PAGE.format(body="")
-
-
-def error_page(msg: str) -> str:
-    return PAGE.format(body=f"<p><b>Error:</b> {html.escape(msg)}</p>")
-
-
-@app.post("/download", response_class=HTMLResponse)
-def do_download(url: str = Form(...), force_reencode: str = Form("")) -> str:
-    # Plain `def` so FastAPI runs it in a worker thread and /health stays responsive.
-    url = url.strip()
-    log.info("Download requested: %s (force_reencode=%s)", url, bool(force_reencode))
-    try:
-        r = media.download(url, force_reencode=bool(force_reencode))
-    except yt_dlp.utils.DownloadError as e:
-        log.error("yt-dlp failed for %s: %s", url, e)
-        return error_page(str(e))
-    except Exception as e:  # noqa: BLE001
-        log.exception("Failed for %s", url)
-        return error_page(str(e))
-
-    c = r.check
-    ok = "OK" if (c.browser_ok and c.faststart) else "PROBLEM"
-    body = (
-        f"<p>Done: <b>{html.escape(r.title)}</b></p>"
-        "<ul>"
-        f"<li>Size: {r.size / 1_000_000:.1f} MB, {c.width}x{c.height}</li>"
-        f"<li>Video: {c.video_codec}, audio: {c.audio_codec}, faststart: {'yes' if c.faststart else 'no'}"
-        f" &rarr; <b>{ok}</b></li>"
-        f"<li>{'Re-encoded with ffmpeg (fallback)' if r.reencoded else 'Native YouTube H.264/AAC, remuxed only (no re-encode)'}</li>"
-        "</ul>"
-        f'<p><a href="/files/{r.path.name}">Save MP4</a> &nbsp; '
-        f'<a href="/files/{r.path.name}?inline=1" target="_blank">Play in browser</a></p>'
-    )
-    return PAGE.format(body=body)
-
-
-@app.get("/files/{file_name}")
-def get_file(file_name: str, inline: int = 0) -> FileResponse:
-    if not FILE_NAME_RE.match(file_name):
-        raise HTTPException(status_code=404)
-    path = DOWNLOAD_DIR / file_name
-    if not path.is_file():
-        raise HTTPException(status_code=404)
-    disposition = "inline" if inline else "attachment"
-    return FileResponse(path, media_type="video/mp4", filename=file_name,
-                        content_disposition_type=disposition)
+@app.get("/", include_in_schema=False)
+def index() -> FileResponse:
+    return FileResponse(STATIC / "index.html", media_type="text/html")

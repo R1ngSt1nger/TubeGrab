@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>TubeGrab</title>
+<style>
+  body { font-family: sans-serif; margin: 1.5em; }
+  table { border-collapse: collapse; margin-top: 1em; }
+  td, th { border-bottom: 1px solid #ccc; padding: .3em .6em; text-align: left; vertical-align: top; }
+  .failed { color: #b00; }
+  .done { color: #070; }
+</style>
+</head>
+<body>
+<h1>TubeGrab</h1>
+<form id="f">
+  <input id="url" size="60" placeholder="https://www.youtube.com/watch?v=..." required>
+  <button>Download</button>
+  <span id="msg"></span>
+</form>
+
+<table>
+  <thead><tr><th>Video</th><th>Status</th><th>Size</th><th></th></tr></thead>
+  <tbody id="jobs"><tr><td colspan="4">Loading…</td></tr></tbody>
+</table>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+
+// Optional API key: asked once, kept in a cookie so download links work too.
+async function api(path, opts = {}) {
+  let r = await fetch(path, opts);
+  if (r.status === 401) {
+    const key = prompt("TubeGrab API key:");
+    if (!key) throw new Error("API key needed");
+    document.cookie = "tubegrab_key=" + encodeURIComponent(key) + "; path=/; max-age=31536000; SameSite=Strict";
+    r = await fetch(path, opts);
+  }
+  return r;
+}
+
+function mb(bytes) { return bytes ? (bytes / 1e6).toFixed(1) + " MB" : ""; }
+function mins(s) { return s ? Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0") : ""; }
+
+function statusText(j) {
+  if (j.status === "downloading") return "downloading " + (j.progress ?? 0).toFixed(0) + "%";
+  if (j.status === "failed") return "failed: " + esc(j.error);
+  return j.status;
+}
+
+async function refresh() {
+  try {
+    const r = await api("/api/jobs");
+    const { jobs } = await r.json();
+    $("jobs").innerHTML = jobs.length ? jobs.map(j => `
+      <tr>
+        <td>${esc(j.title || j.url)}<br><small>${esc(j.url)} ${j.duration_seconds ? "· " + mins(j.duration_seconds) : ""} ${j.height ? "· " + j.height + "p" : ""}</small></td>
+        <td class="${j.status}">${statusText(j)}</td>
+        <td>${mb(j.filesize_bytes)}</td>
+        <td>
+          ${j.status === "done" ? `<a href="${j.file_url}">Save MP4</a> · <a href="${j.file_url}?inline=1" target="_blank">Play</a> · ` : ""}
+          <a href="#" onclick="del('${j.id}');return false">Delete</a>
+        </td>
+      </tr>`).join("") : `<tr><td colspan="4">No downloads yet.</td></tr>`;
+  } catch (e) {
+    $("jobs").innerHTML = `<tr><td colspan="4" class="failed">${esc(e.message)}</td></tr>`;
+  }
+}
+
+async function del(id) {
+  await api("/api/jobs/" + id, { method: "DELETE" });
+  refresh();
+}
+
+$("f").onsubmit = async (e) => {
+  e.preventDefault();
+  $("msg").textContent = "";
+  try {
+    const r = await api("/api/jobs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: $("url").value }),
+    });
+    const j = await r.json();
+    if (!r.ok) { $("msg").textContent = j.error; $("msg").className = "failed"; return; }
+    $("msg").textContent = r.status === 200 ? "Already downloaded/in progress." : "Queued.";
+    $("msg").className = "";
+    $("url").value = "";
+    refresh();
+  } catch (err) { $("msg").textContent = err.message; $("msg").className = "failed"; }
+};
+
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>

@@ -21,14 +21,14 @@ import subprocess
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 import yt_dlp
 
+from app.config import DOWNLOAD_DIR, MAX_HEIGHT, TMP_DIR
+
 log = logging.getLogger("tubegrab.media")
 
-DOWNLOAD_DIR = Path(os.environ.get("DOWNLOAD_DIR", "/data/downloads"))
-TMP_DIR = DOWNLOAD_DIR / ".tmp"
-MAX_HEIGHT = int(os.environ.get("MAX_HEIGHT", "1080"))
 
 
 @dataclass
@@ -146,7 +146,60 @@ def finalise(src: Path, dst: Path, max_height: int,
     return True, src_check
 
 
-def download(url: str, max_height: int = MAX_HEIGHT, force_reencode: bool = False) -> Result:
+class Progress:
+    """Turns yt-dlp's per-stream progress into one monotonic 0-100 figure.
+
+    YouTube's best H.264 is usually two downloads (video, then audio). We weight
+    each stream by its expected size so the bar doesn't jump back to 0 when the
+    audio starts.
+    """
+
+    def __init__(self, requested: list[dict], on_progress: Callable[[float], None]):
+        self.expected = [f.get("filesize") or f.get("filesize_approx") or 0 for f in requested] or [0]
+        self.on_progress = on_progress
+        self.done_files: dict[str, int] = {}
+        self.last = 0.0
+
+    def hook(self, d: dict) -> None:
+        name = d.get("filename") or ""
+        got = d.get("downloaded_bytes") or 0
+        total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+        if d.get("status") == "finished":
+            self.done_files[name] = 1
+            got, total = 1, 1
+        idx = len([n for n in self.done_files if n != name])  # streams finished before this one
+        n = len(self.expected)
+        frac = got / total if total else 0.0
+        if all(self.expected):
+            before = sum(self.expected[:idx])
+            cur = self.expected[min(idx, n - 1)]
+            pct = (before + frac * cur) / sum(self.expected) * 100
+        else:
+            pct = (min(idx, n - 1) + frac) / n * 100
+        pct = min(max(pct, self.last), 99.0)  # monotonic; 100 only when finished
+        if pct - self.last >= 0.5 or d.get("status") == "finished":
+            self.last = pct
+            self.on_progress(round(pct, 1))
+
+
+def _noop(*_a, **_k) -> None:
+    pass
+
+
+def download(
+    url: str,
+    max_height: int = MAX_HEIGHT,
+    force_reencode: bool = False,
+    on_meta: Callable[[dict], None] = _noop,
+    on_progress: Callable[[float], None] = _noop,
+    on_processing: Callable[[], None] = _noop,
+) -> Result:
+    """Download `url` (a canonical single-video URL) to DOWNLOAD_DIR/<id>.mp4.
+
+    on_meta(info)     - called once metadata is known (title, duration, ...)
+    on_progress(pct)  - download progress 0-99
+    on_processing()   - download finished, ffmpeg muxing/converting now
+    """
     # Private temp folder per download; removed afterwards whatever happens.
     work = TMP_DIR / uuid.uuid4().hex
     work.mkdir(parents=True)
@@ -161,8 +214,18 @@ def download(url: str, max_height: int = MAX_HEIGHT, force_reencode: bool = Fals
             "noprogress": True,
         }
         with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=True)
+            # Pass 1: metadata + format choice, no download yet.
+            info = ydl.extract_info(url, download=False)
+            on_meta(info)
+            requested = info.get("requested_formats") or [info]
             log.info("yt-dlp picked format %s (%s)", info.get("format_id"), info.get("format"))
+
+            # Pass 2: download what was chosen.
+            progress = Progress(requested, on_progress)
+            ydl.add_progress_hook(progress.hook)
+            ydl.add_postprocessor_hook(lambda d: on_processing() if d.get("status") == "started" else None)
+            info = ydl.process_ie_result(info, download=True)
+        on_processing()
         video_id = info["id"]
 
         sources = [p for p in work.iterdir() if p.name.startswith("source.") and p.is_file()]
