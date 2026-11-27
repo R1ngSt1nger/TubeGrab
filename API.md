@@ -181,7 +181,7 @@ TopGreen lets a trainer choose the part of a video a question needs (for example
 - The output guarantees below still hold for clips: H.264 + AAC MP4, `+faststart`, height at most `MAX_HEIGHT`, audio and video in sync and starting at time 0.
 - If the clip goes past the end of the video, it stops at the end (not an error). If `start_seconds` is at or after the end, the job fails with `clip_out_of_range`.
 - The `MAX_DURATION_MINUTES` limit applies to the **clip's** length, so a short clip from a long video is fine.
-- For clips, the re-encoding happens during `downloading`, so `progress` rises more slowly. It's an **estimate** based on the expected clip size, because yt-dlp can't report an exact total for a section. `processing` afterwards is quick.
+- For clips, the re-encoding happens during `downloading`. `progress` is the share of the clip ffmpeg has encoded so far (updated about once a second), so it climbs steadily from 0 to 99. `processing` afterwards is quick.
 
 ### Same-video reuse
 

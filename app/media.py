@@ -15,9 +15,12 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
+import signal
 import struct
 import subprocess
+import threading
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -221,6 +224,75 @@ class Progress:
             self.on_progress(round(pct, 1))
 
 
+class ClipWatcher(threading.Thread):
+    """Progress, cancel and size limit for clips.
+
+    yt-dlp hands a clip to ffmpeg and only reports progress once ffmpeg has
+    finished, so we ask ffmpeg to write its own progress (-progress <file>) and
+    read that here: percent = time encoded so far / clip length. If our hook
+    raises (cancelled) or the clip grows past the size limit, we stop ffmpeg
+    and keep the reason in .error for download() to raise.
+    """
+
+    def __init__(self, work: Path, length: float, on_progress: Callable[[float], None],
+                 max_bytes: int | None = None, interval: float = 1.0):
+        super().__init__(name="clip-progress", daemon=True)
+        self.work, self.length, self.on_progress = work, length, on_progress
+        self.max_bytes, self.interval = max_bytes, interval
+        self.file = work / "ffmpeg-progress.txt"
+        self.stop_event = threading.Event()
+        self.error: BaseException | None = None
+        self.last = 0.0
+
+    def ffmpeg_args(self) -> list[str]:
+        return ["-progress", str(self.file), "-nostats"]
+
+    def seconds_done(self) -> float | None:
+        try:
+            with open(self.file, "rb") as f:
+                f.seek(max(0, os.path.getsize(self.file) - 4096))
+                tail = f.read().decode(errors="ignore")
+        except OSError:
+            return None
+        found = re.findall(r"out_time_us=(\d+)", tail)
+        return int(found[-1]) / 1_000_000 if found else None
+
+    def check(self) -> None:
+        if self.max_bytes:
+            size = sum(p.stat().st_size for p in self.work.glob("source*") if p.is_file())
+            if size > self.max_bytes:
+                raise too_large(size, self.max_bytes, partial=True)
+        done = self.seconds_done()
+        if done is None or not self.length:
+            return
+        pct = min(max(done / self.length * 100, self.last), 99.0)
+        if pct - self.last >= 0.5:
+            self.last = pct
+            self.on_progress(round(pct, 1))
+
+    def run(self) -> None:
+        while not self.stop_event.wait(self.interval):
+            try:
+                self.check()
+            except BaseException as e:  # noqa: BLE001 - cancelled or too large
+                self.error = e
+                self.kill_ffmpeg()
+                return
+
+    def kill_ffmpeg(self) -> None:
+        """Stop the ffmpeg yt-dlp started for this clip (found by our progress path)."""
+        marker = str(self.file).encode()
+        for pid_dir in Path("/proc").glob("[0-9]*"):
+            try:
+                if marker in (pid_dir / "cmdline").read_bytes():
+                    os.kill(int(pid_dir.name), signal.SIGTERM)
+            except (OSError, ValueError):
+                continue
+
+    def stop(self) -> None:
+        self.stop_event.set()
+
+
 def _noop(*_a, **_k) -> None:
     pass
 
@@ -315,6 +387,7 @@ def download(
                      info.get("format"), info.get("duration"))
             clip, fraction = check_limits(info, max_duration, max_bytes, clip)
 
+            watcher = None
             if not clip.whole:
                 # Fetch only this section and cut exactly at the times. With
                 # force_keyframes_at_cuts yt-dlp's ffmpeg run re-encodes the clip,
@@ -322,9 +395,12 @@ def download(
                 end = clip.end if clip.end is not None else float("inf")
                 ydl.params["download_ranges"] = yt_dlp.utils.download_range_func(None, [(clip.start, end)])
                 ydl.params["force_keyframes_at_cuts"] = True
+                duration = info.get("duration") or 0
+                length = (clip.end if clip.end is not None else duration) - clip.start
+                watcher = ClipWatcher(work, length, on_progress, max_bytes)
                 ydl.params["external_downloader_args"] = {"ffmpeg_o": [
                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
-                    "-c:a", "aac", "-b:a", "160k",
+                    "-c:a", "aac", "-b:a", "160k", *watcher.ffmpeg_args(),
                 ]}
                 log.info("Clip %s (%.0f%% of the video)", clip.tag(), fraction * 100)
 
@@ -332,7 +408,17 @@ def download(
             progress = Progress(requested, on_progress, max_bytes, fraction)
             ydl.add_progress_hook(progress.hook)
             ydl.add_postprocessor_hook(lambda d: on_processing() if d.get("status") == "started" else None)
-            info = ydl.process_ie_result(info, download=True)
+            if watcher:
+                watcher.start()
+            try:
+                info = ydl.process_ie_result(info, download=True)
+            except yt_dlp.utils.DownloadError:
+                if watcher and watcher.error:  # we stopped ffmpeg: say why
+                    raise watcher.error from None
+                raise
+            finally:
+                if watcher:
+                    watcher.stop()
         on_processing()
         video_id = info["id"]
 
